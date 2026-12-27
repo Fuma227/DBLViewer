@@ -1,2 +1,0 @@
-﻿MSVCRT.lib(exe_main.obj) : error LNK2001: неразрешенный внешний символ _main.
-D:\c++\DBL\Release\DBL.exe : fatal error LNK1120: неразрешенных внешних элементов: 1
