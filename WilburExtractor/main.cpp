@@ -529,42 +529,35 @@ static vector<std::pair<string, Bytes>> mdbFiles;   // path, data ("Auto MDB" bu
 static vector<string> picked;                       // report
 // DBL has no MDB reference that we know of, so files are matched by bone names
 static Motions pickMotions(const Mesh& m, const string& model) {
-    if (mdbFiles.empty()) return readMotions();     // "Load MDB" button
+    if (mdbFiles.empty()) return readMotions();
     std::map<string, bool> mine;
     for (const Bone& b : m.bones) mine[lower(b.name).substr(0, 15)] = true;
-    string hero = lower(model).substr(0, model.find('_'));   // franny_Hi -> franny
-
-    struct Cand { string file; float score; bool named; Motions list; };
-    vector<Cand> cands; float best = 0;
+    string full = lower(model), hero = full.substr(0, full.find('_'));
+    static std::map<string, std::pair<Bytes, Motions>> cache;
+    Motions out; string bestFile; int bestRank = -1; float bestScore = 0;
     for (auto& f : mdbFiles) {
-        static std::map<string, std::pair<Bytes, Motions>> cache;
         auto& cached = cache[f.first];
         if (cached.first != f.second) { mdb = f.second; cached.first = f.second; cached.second = readMotions(); }
         string file = f.first.substr(f.first.find_last_of("\\/") + 1);
         file = file.substr(0, file.rfind('.'));
-        Cand c{ file, 0, lower(file).find(hero) != string::npos, {} };
-        std::map<string, bool> used;
+        string low = lower(file);
+        int rank = low == full ? 3 : low.compare(0, hero.size(), hero) == 0 ? 2 : low.find(hero) != string::npos ? 1 : 0;
+        Motions list; std::map<string, bool> used;
         for (auto& mo : cached.second) {
             size_t hit = 0;
             for (auto& kv : mo.second) hit += mine.count(kv.first);
-            if (mo.second.empty() || hit * 10 < mo.second.size() * 7) continue;   // under 70%: other skeleton
+            if (mo.second.empty() || hit * 10 < mo.second.size() * 7) continue;
             for (auto& kv : mo.second) if (mine.count(kv.first)) used[kv.first] = true;
-            c.list.push_back({ file + "_" + mo.first, mo.second });
+            list.push_back({ file + "_" + mo.first, mo.second });
         }
-        if (c.list.empty()) continue;
-        c.score = float(used.size()) / mine.size();
-        best = fmaxf(best, c.score);
-        cands.push_back(c);
+        if (list.empty()) continue;
+        float score = float(used.size()) / mine.size();
+        if (rank > bestRank || (rank == bestRank && (score > bestScore || (score == bestScore && file.size() < bestFile.size())))) {
+            bestRank = rank; bestScore = score; bestFile = file; out = list;
+        }
     }
     mdb.clear();
-    bool anyNamed = false;
-    for (auto& c : cands) anyNamed |= c.named && c.score >= best * 0.95f;
-    Motions out;
-    for (auto& c : cands) {
-        if (c.score < best * 0.95f || (anyNamed && !c.named)) continue;
-        out.insert(out.end(), c.list.begin(), c.list.end());
-        picked.push_back(fmt("%s.mdb: %zu animations, %.0f%% bones", c.file.c_str(), c.list.size(), c.score * 100));
-    }
+    if (!out.empty()) picked.push_back(fmt("%s.mdb: %zu animations, %.0f%% bones", bestFile.c_str(), out.size(), bestScore * 100));
     return out;
 }
 
@@ -656,6 +649,52 @@ static void addAnimations(Writer& w, std::map<string, Anim>& out, const Mesh& m,
         }
     }
 }
+static bool softAlpha(const Tex& t) {
+    const Bytes px = texRgba(t); size_t n = 0;
+    for (size_t i = 3; i < px.size(); i += 4) n += px[i] > 8 && px[i] < 248;
+    return n * 20 > px.size() / 4;
+}
+static void dumpMaterials(const string& path) {
+    vector<Tex> tex = findTextures(); string out;
+    for (const Mesh& m : findMeshes()) {
+        const size_t b = m.base;
+        uint32_t h[19]; for (int i = 0; i < 19; i++) h[i] = u32(b + 4 + 4 * i);
+        out += fmt("MESH %zu draws=%u\n", b, h[14]);
+        for (uint32_t d = 0; d < h[14] && d < 512; d++) {
+            size_t r = b + h[15] + 40ull * d;
+            uint32_t mat = u32(r + 4), decl = u32(r + 8), first = u32(r + 24), count = u32(r + 28);
+            int t = mat < m.matTex.size() ? m.matTex[mat] : -1;
+            string name = "-"; int f = 0, soft = 0;
+            for (const Tex& q : tex) if (q.index == t) { name = q.name; f = q.fmt; soft = softAlpha(q); break; }
+            int lo = 255, hi = 0; uint32_t vb = u32(b + h[7] + 20ull * decl + 16);
+            if (vb < m.vbs.size() && m.vbs[vb].col >= 0)
+                for (uint32_t i = first; i < first + count && i < m.vbs[vb].count; i++) {
+                    size_t o = m.vbs[vb].data + (size_t)m.vbs[vb].stride * i + m.vbs[vb].col + 3;
+                    if (o < g.size()) { lo = std::min(lo, (int)g[o]); hi = std::max(hi, (int)g[o]); }
+                }
+            out += fmt("draw %u tex=%s fmt=%d soft=%d valpha=%d..%d flags=%08X,%08X,%08X ctx:", d, name.c_str(), f, soft, lo, hi,
+                u32(r), u32(r + 12), u32(b + h[7] + 20ull * decl));
+            uint32_t ctx = mat < h[12] ? u32(b + h[13] + 32ull * mat + 12) : ~0u;
+            for (int i = 0; i < 8; i++) out += fmt(" %08X", u32(b + h[13] + 32ull * mat + 4 * i));
+            out += " |";
+            for (const Chunk& c : chunks) if (c.type == 103 && ctx < u16(c.data)) {
+                size_t e = c.data + u32(c.data + 4 + 4ull * ctx);
+                for (int i = 0; i < 12; i++) out += fmt(" %08X", u32(e + 4 * i));
+            }
+            out += "\n";
+        }
+    }
+    writeFile(path, out.data(), out.size());
+}
+static float glassAlpha(const vector<Tex>& tex, int t) {
+    wchar_t exe[MAX_PATH] = L""; GetModuleFileNameW(0, exe, MAX_PATH);
+    std::wstring file = exe; file = file.substr(0, file.find_last_of(L'\\') + 1) + L"glass.txt";
+    FILE* f = _wfopen(file.c_str(), L"r"); if (!f) return 1;
+    char name[128]; float a, result = 1;
+    while (fscanf(f, "%127s %f", name, &a) == 2)
+        for (const Tex& q : tex) if (q.index == t && q.name.find(name) != string::npos) result = a;
+    fclose(f); return result;
+}
 static string unpack(const string& path) {
     picked.clear();
     vector<Mesh> ms = findMeshes(); vector<Tex> tex = findTextures();
@@ -722,8 +761,13 @@ static string unpack(const string& path) {
             int t = kv.first;
             if (!matIds.count(t)) {
                 string mat = fmt("{\"name\":\"mat_tex%d\",\"doubleSided\":true,", t);
-                if (masked.count(t)) mat += "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.1,";
+                bool soft = false;
+                for (const Tex& q : tex) if (q.index == t && softAlpha(q)) soft = true;
+                float ga = glassAlpha(tex, t);
+                if (soft || ga < 1) mat += "\"alphaMode\":\"BLEND\",";
+                else if (masked.count(t)) mat += "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.1,";
                 mat += "\"pbrMetallicRoughness\":{\"metallicFactor\":0";
+                if (ga < 1) mat += fmt(",\"baseColorFactor\":[1,1,1,%.2f]", ga);
                 if (texImage.count(t)) mat += fmt(",\"baseColorTexture\":{\"index\":%d}", texImage[t]);
                 matIds[t] = mats.size(); mats.push_back(mat + "}}");
             }
@@ -733,20 +777,23 @@ static string unpack(const string& path) {
                 };
             if (m.bones.empty()) { prims.push_back(prim(kv.second)); continue; }
             // two gloves: split when there are separate left and right halves
-            vector<uint32_t> left, right; bool split = true;
-            float gap = 0.1f * (hi[0] - lo[0]);
-            for (size_t i = 0; i + 2 < kv.second.size(); i += 3) {
-                const uint32_t* v = &kv.second[i];
-                float a = pos[3ull * v[0]], b = pos[3ull * v[1]], c = pos[3ull * v[2]];
-                if (a > gap && b > gap && c > gap) left.insert(left.end(), v, v + 3);
-                else if (a < -gap && b < -gap && c < -gap) right.insert(right.end(), v, v + 3);
-                else split = false;
+            const vector<uint32_t>& ix = kv.second;
+            std::map<std::array<float, 3>, size_t> weld; vector<size_t> par, key(ix.size());
+            auto root = [&](size_t i) { while (par[i] != i) i = par[i] = par[par[i]]; return i; };
+            for (size_t i = 0; i < ix.size(); i++) {
+                std::array<float, 3> p = { pos[3ull * ix[i]], pos[3ull * ix[i] + 1], pos[3ull * ix[i] + 2] };
+                auto it = weld.insert({ p, par.size() }); if (it.second) par.push_back(par.size());
+                key[i] = it.first->second;
             }
-            if (split && !left.empty() && !right.empty()) {
-                parts.push_back({ fmt("part_tex%d_L", t), prim(left) });
-                parts.push_back({ fmt("part_tex%d_R", t), prim(right) });
+            for (size_t i = 0; i + 2 < ix.size(); i += 3) { par[root(key[i + 1])] = root(key[i]); par[root(key[i + 2])] = root(key[i]); }
+            std::map<size_t, vector<uint32_t>> pieces;
+            for (size_t i = 0; i + 2 < ix.size(); i += 3) { vector<uint32_t>& v = pieces[root(key[i])]; v.insert(v.end(), ix.begin() + i, ix.begin() + i + 3); }
+            int number = 0;
+            for (auto& pc : pieces) {
+                std::map<int, int> votes; int best = 0, most = 0;
+                for (uint32_t v : pc.second) { int b = jn[4ull * v], c = ++votes[b]; if (c > most) { most = c; best = b; } }
+                parts.push_back({ fmt("%02d_", number++) + esc(m.bones[best].name) + fmt("_tex%d", t), prim(pc.second) });
             }
-            else parts.push_back({ fmt("part_tex%d", t), prim(kv.second) });
         }
         if (m.bones.empty()) {
             objMeshes[owner].push_back(meshes.size());
@@ -804,6 +851,7 @@ static string unpack(const string& path) {
     j += "}";
     if (!writeFile(dir + stem + ".bin", w.bin.data(), w.bin.size()) || !writeFile(path, j.data(), j.size())) return "Write error";
     string report = fmt("Unpacked: %zu meshes (%zu placed, %zu unplaced), %zu triangles, %zu bones, %zu textures, %zu animations.", ms.size(), placed, loose.size(), tris, bonesTotal, tex.size(), anims.size());
+    dumpMaterials(dir + stem + "_materials.txt");
     for (const string& s : picked) report += "\r\n" + s;
     return report;
 }
@@ -1040,7 +1088,13 @@ static string imageName(const Gltf& x, const J& pr, const J** image) {
     const J& im = x.j["images"].at((size_t)x.j["textures"].at((size_t)bt["index"].n)["source"].n);
     if (image) *image = &im;
     string n = im["name"].s.empty() ? im["uri"].s : im["name"].s;
-    return n.substr(0, n.find('.'));
+    n = Gltf::unurl(n); n = n.substr(n.find_last_of("\\/") + 1);
+    for (;;) {
+        size_t d = n.rfind('.'); if (d == string::npos) return n;
+        string e = lower(n.substr(d + 1));
+        if (e != "png" && e != "jpg" && e != "jpeg" && (e.empty() || e.find_first_not_of("0123456789") != string::npos)) return n;
+        n.resize(d);
+    }
 }
 static bool decodeImage(const Gltf& x, const J& im, int& w, int& h, Bytes& rgba) {
     Bytes d;
@@ -1086,6 +1140,7 @@ static vector<uint32_t> makeStrip(const vector<Face3>& ts) {
 }
 struct NewVert { float p[3], n[3], uv[2]; uint8_t col[4]; int bone; };
 struct Draw { int mat; vector<Face3> tris; std::set<int> bones; };
+static std::set<int> reservedTex;
 static string rebuildMesh(const Gltf& x, const Mesh& m) {
     const size_t b = m.base;
     uint32_t h[19]; for (int i = 0; i < 19; i++) h[i] = u32(b + 4 + 4 * i);
@@ -1095,7 +1150,6 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
     if (!chunk.data || (g[chunk.data - 62] != 0x0E && g[chunk.data - 62] != 0x0B)) return "model chunk not found";
     const VB layout0 = m.vbs[0];
     for (const VB& v : m.vbs) if (v.stride != layout0.stride || v.nrm != layout0.nrm || v.uv[0] != layout0.uv[0] || v.slot != layout0.slot) return "different vertex formats";
-    if (layout0.slot < 0 || layout0.uv[0] < 0) return "mesh without bones or UV";
 
     // skeleton: rest positions come from the glTF
     auto boneOf = [&](const J& skin, size_t joint) {
@@ -1121,14 +1175,14 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
         }
     }
 
-    // primitives of all skinned meshes
+    // primitives of all meshes passed in
     struct Prim { const J* pr; const J* skin; int mat; int image; bool white; };
     vector<Prim> prims; vector<std::pair<string, const J*>> fresh;    // images that the DBL does not have
-    vector<Tex> tex = findTextures(); std::set<int> claimed; std::map<string, const J*> known;
+    vector<Tex> tex = findTextures(); std::set<int> claimed = reservedTex; std::map<string, const J*> known;
     for (const J& nd : x.j["nodes"].a) {
-        if (!nd.has("mesh") || !nd.has("skin")) continue;
+        if (!nd.has("mesh") || (nb && !nd.has("skin"))) continue;
         for (const J& pr : x.j["meshes"].at((size_t)nd["mesh"].n)["primitives"].a) {
-            if (!pr["attributes"].has("JOINTS_0") || !pr.has("indices")) continue;
+            if ((nb && !pr["attributes"].has("JOINTS_0")) || !pr.has("indices")) continue;
             Prim p{ &pr, &x.j["skins"].at((size_t)nd["skin"].n), -1, -1, false };
             const J* im = 0; string name = imageName(x, pr, &im);
             if (im) {
@@ -1147,27 +1201,42 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
             prims.push_back(p);
         }
     }
-    if (prims.empty()) return "no skinned meshes in the glTF (export with the armature)";
+    if (prims.empty()) return "no meshes to import in the glTF";
 
-    // new images go into one atlas in the largest texture that the model no longer uses
+    // new images go into one atlas: any number of them, bigger images get more room
     bool needAtlas = false; for (const Prim& p : prims) needAtlas |= p.mat < 0;
     int atlasMat = -1, atlasTex = -1, W = 0, H = 0;
-    if (needAtlas) {
-        for (const Tex& t : tex) if (!claimed.count(t.index) && t.w * t.h > W * H)
-            for (size_t i = 0; i < m.matTex.size(); i++) if (m.matTex[i] == t.index) { atlasMat = (int)i; atlasTex = t.index; W = t.w; H = t.h; break; }
-        if (atlasMat < 0) return "no free texture slot for the new images";
-    }
     struct Cell { int x, y, w, h; };
+    if (needAtlas) {
+        // first a texture that nothing uses, otherwise the largest one of this mesh
+        for (int pass = 0; pass < 2 && atlasMat < 0; pass++)
+            for (const Tex& t : tex) if ((pass || !claimed.count(t.index)) && t.w * t.h > W * H)
+                for (size_t i = 0; i < m.matTex.size(); i++) if (m.matTex[i] == t.index) { atlasMat = (int)i; atlasTex = t.index; W = t.w; H = t.h; break; }
+        if (atlasMat < 0) return "the mesh has no texture slot";
+        reservedTex.insert(atlasTex);
+        // parts that used this slot directly move into the atlas too
+        for (Prim& p : prims) if (p.mat == atlasMat) {
+            const J* im = 0; string name = imageName(x, *p.pr, &im);
+            p.mat = -1;
+            if (!im) { p.white = true; continue; }
+            p.image = -1;
+            for (size_t i = 0; i < fresh.size(); i++) if (fresh[i].first == name) p.image = (int)i;
+            if (p.image < 0) { p.image = (int)fresh.size(); fresh.push_back({ name, im }); }
+        }
+    }
     vector<Cell> cells(fresh.size()); Cell white{ 0, 0, 0, 0 };
     Bytes atlas(4ull * W * H, 255);
     if (needAtlas) {
-        vector<Bytes> px(fresh.size()); vector<std::pair<int, int>> size(fresh.size()); size_t main_ = 0;
+        vector<Bytes> px(fresh.size()); vector<std::pair<int, int>> size(fresh.size());
+        struct Item { int id; double weight; };
+        vector<Item> items; double all = 0;
         for (size_t i = 0; i < fresh.size(); i++) {
             if (!decodeImage(x, *fresh[i].second, size[i].first, size[i].second, px[i])) return "cannot read image " + fresh[i].first;
-            if (size[i].first * size[i].second > size[main_].first * size[main_].second) main_ = i;
+            double s = (double)size[i].first * size[i].second; all += s;
+            items.push_back({ (int)i, s });
         }
-        int strip = 32; for (size_t i = 0; i < fresh.size(); i++) if (i != main_) strip = std::max(strip, std::min(size[i].second, H / 4));
-        int top = H - strip - 8, cx = 4;
+        items.push_back({ -1, std::max(all / 64, 1.0) });          // white square for parts without a texture
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.weight > b.weight; });
         auto paste = [&](const Bytes& src, int sw, int sh, const Cell& c) {
             Bytes s = resizeRgba(src, sw, sh, c.w, c.h);
             for (int y = -2; y < c.h + 2; y++) for (int u = -2; u < c.w + 2; u++) {     // 2 pixel border
@@ -1175,16 +1244,27 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
                 memcpy(&atlas[4ull * ((size_t)ay * W + ax)], &s[4ull * ((size_t)std::min(std::max(y, 0), c.h - 1) * c.w + std::min(std::max(u, 0), c.w - 1))], 4);
             }
             };
-        for (size_t i = 0; i < fresh.size(); i++) {
-            if (i == main_) continue;
-            cells[i] = { cx, top + 4, std::min(size[i].first, W / 4), std::min(size[i].second, strip) };
-            cx += cells[i].w + 12;
-            if (cx + 40 > W) return "too many new images for the atlas";
-            paste(px[i], size[i].first, size[i].second, cells[i]);
+        // split the slot in two again and again until every image has its own rectangle
+        struct Job { size_t a, b; Cell r; };
+        vector<Job> jobs = { { 0, items.size(), { 0, 0, W, H } } };
+        while (!jobs.empty()) {
+            Job j = jobs.back(); jobs.pop_back();
+            if (j.b - j.a == 1) {
+                Cell c{ j.r.x + 2, j.r.y + 2, std::max(1, j.r.w - 4), std::max(1, j.r.h - 4) };
+                int id = items[j.a].id;
+                if (id < 0) { white = c; paste(Bytes(4 * 4, 255), 2, 2, c); }
+                else { cells[id] = c; paste(px[id], size[id].first, size[id].second, c); }
+                continue;
+            }
+            double total = 0, left = 0; for (size_t i = j.a; i < j.b; i++) total += items[i].weight;
+            size_t mid = j.a;
+            while (mid + 1 < j.b && left < total / 2) left += items[mid++].weight;
+            double part = std::min(std::max(left / total, 0.2), 0.8);
+            Cell first = j.r, second = j.r;
+            if (j.r.w >= j.r.h) { first.w = int(j.r.w * part + .5); second.x += first.w; second.w -= first.w; }
+            else { first.h = int(j.r.h * part + .5); second.y += first.h; second.h -= first.h; }
+            jobs.push_back({ j.a, mid, first }); jobs.push_back({ mid, j.b, second });
         }
-        white = { cx, top + 4, 32, 32 };
-        paste(Bytes(4 * 4, 255), 2, 2, white);
-        if (!fresh.empty()) { cells[main_] = { 0, 0, W, top }; paste(px[main_], size[main_].first, size[main_].second, cells[main_]); }
     }
 
     // vertices and triangles
@@ -1196,7 +1276,7 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
             jn = x.read(at["JOINTS_0"], jc), wt = x.read(at["WEIGHTS_0"], wc), ix = x.read((*p.pr)["indices"], xc), col;
         if (at.has("COLOR_0")) col = x.read(at["COLOR_0"], cc);
         size_t n = pos.size() / 3, first = verts.size();
-        if (pc != 3 || nc != 3 || jc != 4 || wc != 4 || nrm.size() < 3 * n || jn.size() < 4 * n || wt.size() < 4 * n) return "glTF must have normals and skin weights";
+        if (pc != 3 || nc != 3 || nrm.size() < 3 * n || (nb && (jc != 4 || wc != 4 || jn.size() < 4 * n || wt.size() < 4 * n))) return "glTF must have normals and skin weights";
         int mat = p.mat < 0 ? atlasMat : p.mat;
         for (size_t i = 0; i < n; i++) {
             NewVert v;
@@ -1213,7 +1293,7 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
                 v.uv[0] = (c.x + .5f + s * (c.w - 1)) / W; v.uv[1] = (c.y + .5f + t * (c.h - 1)) / H;
             }
             v.bone = 0; float best = 0;              // the DBL keeps one bone per vertex
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < 4 && nb; k++) {
                 int bone = wt[4 * i + k] > best ? boneOf(*p.skin, (size_t)jn[4 * i + k]) : -1;
                 if (bone >= 0) { best = wt[4 * i + k]; v.bone = bone; }
             }
@@ -1246,6 +1326,7 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
             draws.push_back(d); rest.swap(left);
         }
     }
+    if (draws.empty()) return "mesh has no triangles";
     // keep at least the old number of draw records, so the table stays where it was
     while (draws.size() < h[14]) {
         size_t big = 0; for (size_t i = 1; i < draws.size(); i++) if (draws[i].tris.size() > draws[big].tris.size()) big = i;
@@ -1282,10 +1363,10 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
         for (uint32_t id : order) {
             const NewVert& v = verts[id]; Bytes r(stride, 0);
             float slot = float(std::find(pal.begin(), pal.end(), v.bone) - pal.begin());
-            memcpy(&r[0], v.p, 12); memcpy(&r[layout0.slot], &slot, 4);
+            memcpy(&r[0], v.p, 12); if (layout0.slot >= 0) memcpy(&r[layout0.slot], &slot, 4);
             if (layout0.nrm >= 0) memcpy(&r[layout0.nrm], v.n, 12);
             if (layout0.col >= 0) memcpy(&r[layout0.col], v.col, 4);
-            memcpy(&r[layout0.uv[0]], v.uv, 8);
+            if (layout0.uv[0] >= 0) memcpy(&r[layout0.uv[0]], v.uv, 8);
             if (layout0.uv[1] >= 0) memcpy(&r[layout0.uv[1]], v.uv, 8);
             vbs.back().insert(vbs.back().end(), r.begin(), r.end());
         }
@@ -1300,6 +1381,7 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
         Bytes p; for (size_t i = 0; i < pal.size(); i++) { p.push_back((uint8_t)pal[i]); p.push_back((uint8_t)i); }
         pals.push_back(p);
     }
+    if (vbs.size() > 64 || dl.size() > 64) return "mesh too large";
     h[16] = append(ib.data(), ib.size() * 2); h[17] = (uint32_t)ib.size();
     vector<uint32_t> table;
     for (const Bytes& v : vbs) table.insert(table.end(), { append(v.data(), v.size()), uint32_t(v.size() / layout0.stride), layout0.stride, (uint32_t)v.size() });
@@ -1308,7 +1390,7 @@ static string rebuildMesh(const Gltf& x, const Mesh& m) {
     h[6] = (uint32_t)dl.size(); h[7] = append(decls.data(), decls.size() * 4);
     vector<uint32_t> palTable;
     for (const Bytes& p : pals) { uint32_t off = append(p.data(), p.size()); palTable.insert(palTable.end(), { uint32_t(p.size() / 2), off }); }
-    h[10] = (uint32_t)pals.size(); h[11] = append(palTable.data(), palTable.size() * 4);
+    h[10] = nb ? (uint32_t)pals.size() : 0; h[11] = append(palTable.data(), palTable.size() * 4);
     if (draws.size() == h[14]) memcpy(&g[b + h[15]], rows.data(), rows.size() * 4);
     else { h[15] = append(rows.data(), rows.size() * 4); h[14] = (uint32_t)draws.size(); }
     while (tail.size() % 64) tail.push_back(0);
@@ -1351,25 +1433,16 @@ static bool newTopology(const Gltf& x, const Mesh& m, size_t totalIds) {
     }
     return tris && (tris != m.tris.size() || badVertexIds(x, totalIds));
 }
-static string importGltf(const string& path) {
-    Gltf x; if (!x.load(path)) return "Cannot read glTF/GLB";
+static string importGltf(const string& path);   // is in import.h
+static string importInPlace(const Gltf& x) {
     vector<Mesh> ms = findMeshes(); if (ms.empty()) return "Open a DBL first";
     struct Ref { size_t mesh; int vb; uint32_t n; };
     vector<Ref> refs;
     for (size_t i = 0; i < ms.size(); i++) for (size_t v = 0; v < ms[i].vbs.size(); v++)
         for (uint32_t n = 0; n < ms[i].vbs[v].count; n++) refs.push_back({ i, (int)v, n });
-    // other topology: write the new mesh into the largest skinned mesh
-    const Mesh* skinned = 0; for (const Mesh& m : ms) if (!m.bones.empty() && (!skinned || m.tris.size() > skinned->tris.size())) skinned = &m;
-    if (skinned && newTopology(x, *skinned, refs.size())) {
-        const Bytes backup = g;
-        string result = rebuildMesh(x, *skinned);
-        if (result.compare(0, 8, "Imported")) { g = backup; parseDbl(); return "NOT imported: " + result; }
-        return result;
-    }
-    if (badVertexIds(x, refs.size())) return "NOT imported: topology of a mesh without bones was changed";
     int texChanged = importTextures(x);
     const Bytes before = g;
-    std::map<size_t, bool> moved, painted, reboned; size_t matched = 0, badBone = 0, prims = 0;
+    std::map<size_t, bool> moved, painted, reboned; size_t badBone = 0;
     for (const J& mesh : x.j["meshes"].a) for (const J& pr : mesh["primitives"].a) {
         const J& at = pr["attributes"];
         if (!at.has("TEXCOORD_1")) continue;
@@ -1382,7 +1455,6 @@ static string importGltf(const string& path) {
         // which skin does this primitive use
         const J* skin = 0;
         for (const J& nd : x.j["nodes"].a) if (nd.has("mesh") && nd.has("skin") && &x.j["meshes"].at((size_t)nd["mesh"].n) == &mesh) skin = &x.j["skins"].at((size_t)nd["skin"].n);
-        prims++;
         // only vertices that the triangles use
         vector<bool> inUse(pos.size() / 3, !pr.has("indices"));
         if (pr.has("indices")) { int xc; for (float f : x.read(pr["indices"], xc)) if ((size_t)f < inUse.size()) inUse[(size_t)f] = true; }
@@ -1390,7 +1462,7 @@ static string importGltf(const string& path) {
             if (!inUse[i]) continue;
             float fid = idv[2 * i]; if (fid < 0 || fid >= refs.size() || fabsf(fid - floorf(fid + .5f)) > .01f) continue;
             size_t id = (size_t)(fid + .5f); Ref r = refs[id]; Mesh& m = ms[r.mesh];
-            VB vb = m.vbs[r.vb]; size_t p = vb.data + (size_t)m.vbs[r.vb].stride * r.n; matched++;
+            VB vb = m.vbs[r.vb]; size_t p = vb.data + (size_t)vb.stride * r.n;
             // split copies of one vertex: the first changed one wins
             if (!moved.count(id)) {
                 bool c = false; for (int k = 0; k < 3; k++) c |= put(p + 4 * k, pos[3 * i + k], 2e-6f);
@@ -1426,7 +1498,6 @@ static string importGltf(const string& path) {
             }
         }
     }
-    if (!prims || !matched) { g = before; return fmt("Textures: %d. No geometry: TEXCOORD_1 (second UV map) with vertex ids is missing.\r\nKeep it when exporting.", texChanged); }
     if (!moved.empty()) updateBounds(ms);
     // moved objects
     int objMoved = 0; string warn;
@@ -1452,7 +1523,7 @@ static string importGltf(const string& path) {
         objMoved += c;
     }
     if (badBone) warn += fmt("\r\n%zu vertices: bone name or palette does not match, kept old bone", badBone);
-    return fmt("Imported. Moved: %zu, UV/normals: %zu, rebound: %zu, textures: %d, objects moved: %d.\r\nNow click \"Save As\".", moved.size(), painted.size(), reboned.size(), texChanged, objMoved) + warn;
+    return fmt("Moved: %zu, UV/normals: %zu, rebound: %zu, textures: %d, objects moved: %d.", moved.size(), painted.size(), reboned.size(), texChanged, objMoved) + warn;
 }
 
 #ifdef _WIN32

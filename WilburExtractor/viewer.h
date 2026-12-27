@@ -14,7 +14,7 @@
 
 typedef std::array<float, 16> M4;
 struct VNode { float t[3] = { 0,0,0 }, q[4] = { 0,0,0,1 }, s[3] = { 1,1,1 }; M4 m{}; bool hasM = false; int parent = -1, mesh = -1, skin = -1; bool hidden = false; string name; };
-struct VPart { vector<float> pos, uv, jn, ix; int tex = -1; };
+struct VPart { vector<float> pos, uv, jn, ix, col; int tex = -1; bool blend = false; float alpha = 1; };
 struct VChan { int node, path; vector<float> in, out; };
 struct VClip { string name; float len = 0; vector<VChan> ch; };
 static vector<VNode> vNodes; static vector<vector<VPart>> vMeshes; static vector<VClip> vClips;
@@ -111,11 +111,13 @@ static void vShowDblTex(int i) {
 static bool vGeoDirty = true; static GLuint vList = 0; static vector<M4> vGm;
 static void vBuild(bool useTex) {
     vGlobals(vGm);
-    if (!vList) vList = glGenLists(1);
-    glNewList(vList, GL_COMPILE);
+    if (!vList) vList = glGenLists(2);
+    for (int pass = 0; pass < 2; pass++) {
+        glNewList(vList + pass, GL_COMPILE);
     for (size_t n = 0; n < vNodes.size(); n++) {
         if (vNodes[n].mesh < 0 || vNodes[n].hidden) continue;
         for (const VPart& p : vMeshes[vNodes[n].mesh]) {
+            if (p.blend != (pass == 1)) continue;
             vector<float> v = vPose(p, (int)n, vGm);
             bool t = useTex && p.tex >= 0 && !p.uv.empty();
             if (t) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, vTex[p.tex]); }
@@ -132,12 +134,48 @@ static void vBuild(bool useTex) {
                 float nx = e[1] * f[2] - e[2] * f[1], ny = e[2] * f[0] - e[0] * f[2], nz = e[0] * f[1] - e[1] * f[0];
                 float len = sqrtf(nx * nx + ny * ny + nz * nz);
                 if (len > 0) glNormal3f(nx / len, ny / len, nz / len);
-                for (size_t j : q) { if (t) glTexCoord2fv(&p.uv[2 * j]); glVertex3fv(&v[3 * j]); }
+                for (size_t j : q) {
+                    glColor4f(1, 1, 1, p.alpha);
+                    if (t) glTexCoord2fv(&p.uv[2 * j]); glVertex3fv(&v[3 * j]);
+                }
             }
             glEnd();
         }
     }
     glEndList();
+    }
+}
+static std::set<int> vSelSet;
+static void vSelectNode(int node);
+// какой объект под мышкой (-1 = пустое место)
+static int vPick(int mx, int my) {
+    if (vGm.size() != vNodes.size()) return -1;
+    RECT rc; GetClientRect(vGl, &rc); float W = (float)std::max(1L, rc.right), H = (float)std::max(1L, rc.bottom);
+    float sy = sinf(vYaw), cy = cosf(vYaw), sp = sinf(vPitch), cp = cosf(vPitch);
+    float F[3] = { sy * cp, -sp, -cy * cp }, R[3] = { cy, 0, sy }, U[3] = { sy * sp, cp, -cy * sp };
+    float x = (2 * mx / W - 1) * 0.41f * W / H, y = (1 - 2 * my / H) * 0.41f, o[3], d[3];
+    for (int k = 0; k < 3; k++) { o[k] = vCenter[k] - F[k] * vDist; d[k] = F[k] + R[k] * x + U[k] * y; }
+    auto cross = [](const float* a, const float* b, float* r) { r[0] = a[1] * b[2] - a[2] * b[1]; r[1] = a[2] * b[0] - a[0] * b[2]; r[2] = a[0] * b[1] - a[1] * b[0]; };
+    auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    float best = 1e30f; int hit = -1;
+    for (size_t n = 0; n < vNodes.size(); n++) {
+        if (vNodes[n].mesh < 0 || vNodes[n].hidden) continue;
+        for (const VPart& p : vMeshes[vNodes[n].mesh]) {
+            vector<float> v = vPose(p, (int)n, vGm);
+            for (size_t i = 0; i + 2 < p.ix.size(); i += 3) {
+                size_t a = (size_t)p.ix[i], b = (size_t)p.ix[i + 1], c = (size_t)p.ix[i + 2];
+                if (std::max(a, std::max(b, c)) >= v.size() / 3) continue;
+                float e1[3], e2[3], T[3], P[3], Q[3];
+                for (int k = 0; k < 3; k++) { e1[k] = v[3 * b + k] - v[3 * a + k]; e2[k] = v[3 * c + k] - v[3 * a + k]; T[k] = o[k] - v[3 * a + k]; }
+                cross(d, e2, P); float det = dot(e1, P);
+                if (fabsf(det) < 1e-20f) continue;
+                cross(T, e1, Q);
+                float s = dot(T, P) / det, q = dot(d, Q) / det, t = dot(e2, Q) / det;
+                if (s >= 0 && q >= 0 && s + q <= 1 && t > 0 && t < best) { best = t; hit = (int)n; }
+            }
+        }
+    }
+    return hit;
 }
 static void vDraw() {
     if (!vRc) return;
@@ -170,13 +208,38 @@ static void vDraw() {
     glTranslatef(-vCenter[0], -vCenter[1], -vCenter[2]);
     glEnable(GL_LIGHTING); glEnable(GL_LIGHT0); glEnable(GL_COLOR_MATERIAL);
     glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, 1); glColor3f(1, 1, 1);
+    auto scene = [&]() {
+        glCallList(vList);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE); glAlphaFunc(GL_GREATER, 0.01f);
+        glCallList(vList + 1);
+        glDepthMask(GL_TRUE); glDisable(GL_BLEND); glAlphaFunc(GL_GREATER, 0.1f);
+        };
     proj(vSize * 0.01, vSize * 100);          // дальняя часть
-    glCallList(vList);
+    scene();
     glClear(GL_DEPTH_BUFFER_BIT);
     proj(vSize * 0.00001, vSize * 0.0101);    // то, что вплотную к камере
-    glCallList(vList);
+    scene();
     proj(vSize * 0.00001, vSize * 100);       // для отрисовки костей
     glDisable(GL_LIGHTING); glDisable(GL_COLOR_MATERIAL);
+    if (!vSelSet.empty()) {                   // сетка выделенных объектов
+        glDisable(GL_TEXTURE_2D); glDisable(GL_DEPTH_TEST); glDisable(GL_ALPHA_TEST);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); glColor3f(1, 1, 1);
+        for (int n : vSelSet) {
+            if (n >= (int)vNodes.size() || vNodes[n].mesh < 0 || vNodes[n].hidden) continue;
+            for (const VPart& p : vMeshes[vNodes[n].mesh]) {
+                vector<float> v = vPose(p, n, vGm);
+                glBegin(GL_TRIANGLES);
+                for (size_t i = 0; i + 2 < p.ix.size(); i += 3) {
+                    size_t a = (size_t)p.ix[i], b = (size_t)p.ix[i + 1], c = (size_t)p.ix[i + 2];
+                    if (std::max(a, std::max(b, c)) >= v.size() / 3) continue;
+                    glVertex3fv(&v[3 * a]); glVertex3fv(&v[3 * b]); glVertex3fv(&v[3 * c]);
+                }
+                glEnd();
+            }
+        }
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    }
     if (SendMessageW(vChkBones, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         glDisable(GL_TEXTURE_2D); glDisable(GL_DEPTH_TEST);
         std::set<int> joints; for (auto& s : vSkins) joints.insert(s.first.begin(), s.first.end());
@@ -189,9 +252,8 @@ static void vDraw() {
 }
 static void vUpdateUi() {
     int last = vClip >= 0 ? (int)(vClips[vClip].len * 30 + 0.5f) : 0;
-    SendMessageW(vSpeed, TBM_SETRANGE, TRUE, MAKELPARAM(0, 400));   // 0.00 ... 4.00
-    SendMessageW(vSpeed, TBM_SETPAGESIZE, 0, 10);
-    SendMessageW(vSpeed, TBM_SETPOS, TRUE, 100);                    // 1.00                // 1.00
+    SendMessageW(vSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, last));
+    SendMessageW(vSlider, TBM_SETPOS, TRUE, (int)vFrame);
     SetWindowTextW(vLabel, wide16(fmt("Frame %d / %d", (int)vFrame, last)).c_str());
     SetWindowTextW(vPlay, vPaused ? L"Play" : L"Pause");
 }
@@ -206,6 +268,10 @@ static LRESULT CALLBACK vGlProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
     if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) { SetFocus(w); SetCapture(w); mx = x; my = y; }
     if (m == WM_LBUTTONUP || m == WM_RBUTTONUP) ReleaseCapture();
+    static int px, py;
+    if (m == WM_LBUTTONDOWN) { px = x; py = y; }
+    if (m == WM_LBUTTONUP && !vImgW && abs(x - px) <= 8 && abs(y - py) <= 8)
+        vSelectNode(vPick(x, y));   // -1 (пустота) снимает выделение
     if (m == WM_MOUSEMOVE && GetCapture() == w) {
         bool rotate = (wp & (vFly ? MK_RBUTTON : MK_LBUTTON)) != 0;
         bool pan = (wp & (vFly ? MK_LBUTTON : MK_RBUTTON)) != 0;
@@ -236,31 +302,136 @@ static LRESULT CALLBACK vGlProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 }
 static bool vAnimTab = false; static string vLast;
 static HWND vParts; static bool vFilling = false;
+struct TItem { HTREEITEM h; int node, parent; bool unit; vector<int> kids; };
+static vector<TItem> vItems;
+static vector<string> vImgNames;
+static int vSelItem = -1;
+
+static void vCollect(int i) {
+    if (vItems[i].node >= 0) vSelSet.insert(vItems[i].node);
+    for (int k : vItems[i].kids) vCollect(k);
+}
+static bool vInBranch(int i, int root) {
+    for (; i >= 0; i = vItems[i].parent) if (i == root) return true;
+    return false;
+}
+static void vSelectItem(int i) {
+    vSelItem = i; vSelSet.clear(); if (i >= 0) vCollect(i);
+    vFilling = true;
+    SendMessageW(vParts, TVM_SELECTITEM, TVGN_CARET, (LPARAM)(i >= 0 ? vItems[i].h : 0));
+    vFilling = false;
+    InvalidateRect(vParts, 0, TRUE); InvalidateRect(vGl, 0, FALSE);
+}
+// клик в 3D: сначала всё тело / вся перчатка, повторный клик: одна часть
+static void vSelectNode(int node) {
+    int leaf = -1;
+    for (size_t i = 0; i < vItems.size(); i++) if (node >= 0 && vItems[i].node == node) leaf = (int)i;
+    if (leaf < 0) { vSelectItem(-1); return; }
+    int unit = leaf;
+    for (int i = leaf; i >= 0; i = vItems[i].parent) if (vItems[i].unit) unit = i;
+    vSelectItem(vSelItem >= 0 && vInBranch(vSelItem, unit) ? leaf : unit);
+}
+static int vAddItem(int parent, const string& name, int node, bool unit) {
+    int id = (int)vItems.size();
+    std::wstring w = wide16(name);
+    TVINSERTSTRUCTW t = {};
+    t.hParent = parent < 0 ? TVI_ROOT : vItems[parent].h; t.hInsertAfter = TVI_LAST;
+    t.item.mask = TVIF_TEXT | TVIF_PARAM; t.item.pszText = (LPWSTR)w.c_str(); t.item.lParam = id;
+    HTREEITEM h = (HTREEITEM)SendMessageW(vParts, TVM_INSERTITEMW, 0, (LPARAM)&t);
+    vItems.push_back({ h, node, parent, unit, {} });
+    if (parent >= 0) vItems[parent].kids.push_back(id);
+    return id;
+}
+static void vSetCheck(int i, bool on) {
+    TVITEMW it = {}; it.mask = TVIF_STATE; it.hItem = vItems[i].h;
+    it.stateMask = TVIS_STATEIMAGEMASK; it.state = INDEXTOSTATEIMAGEMASK(on ? 2 : 1);
+    SendMessageW(vParts, TVM_SETITEMW, 0, (LPARAM)&it);
+}
+static bool vRefreshChecks(int i) {
+    bool on = vItems[i].node >= 0 && !vNodes[vItems[i].node].hidden;
+    for (int k : vItems[i].kids) on |= vRefreshChecks(k);
+    vSetCheck(i, on); return on;
+}
+static void vRefreshAll() {
+    for (size_t i = 0; i < vItems.size(); i++) if (vItems[i].parent < 0) vRefreshChecks((int)i);
+    vGeoDirty = true; InvalidateRect(vGl, 0, FALSE);
+}
+static void vHideBranch(int i, bool hidden) {
+    if (vItems[i].node >= 0) vNodes[vItems[i].node].hidden = hidden;
+    for (int k : vItems[i].kids) vHideBranch(k, hidden);
+}
+static void vCheckClicked(int i) {
+    if (i < 0 || i >= (int)vItems.size()) return;
+    TVITEMW it = {}; it.mask = TVIF_STATE; it.hItem = vItems[i].h; it.stateMask = TVIS_STATEIMAGEMASK;
+    SendMessageW(vParts, TVM_GETITEMW, 0, (LPARAM)&it);
+    vHideBranch(i, (it.state >> 12) != 2);
+    vRefreshAll();
+}
 static void vFillParts() {
-    vFilling = true; SendMessageW(vParts, LVM_DELETEALLITEMS, 0, 0);
-    int row = 0;
+    vFilling = true;
+    SendMessageW(vParts, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT);
+    vItems.clear(); vSelSet.clear(); vSelItem = -1;
+    string model = u8(vDbl);
+    model = model.substr(model.find_last_of("\\/") + 1); model = model.substr(0, model.rfind('.'));
+
+    std::map<int, std::map<int, vector<int>>> skins;   // skin -> текстура -> объекты
+    vector<int> other;
     for (size_t i = 0; i < vNodes.size(); i++) {
         if (vNodes[i].mesh < 0) continue;
-        std::wstring name = wide16(vNodes[i].name);
-        LVITEMW it = {}; it.mask = LVIF_TEXT | LVIF_PARAM; it.iItem = row; it.pszText = (LPWSTR)name.c_str(); it.lParam = (LPARAM)i;
-        SendMessageW(vParts, LVM_INSERTITEMW, 0, (LPARAM)&it);
-        LVITEMW st = {}; st.stateMask = LVIS_STATEIMAGEMASK; st.state = INDEXTOSTATEIMAGEMASK(vNodes[i].hidden ? 1 : 2);
-        SendMessageW(vParts, LVM_SETITEMSTATE, row++, (LPARAM)&st);
+        if (vNodes[i].skin >= 0 && !vMeshes[vNodes[i].mesh].empty()) skins[vNodes[i].skin][vMeshes[vNodes[i].mesh][0].tex].push_back((int)i);
+        else other.push_back((int)i);
     }
-    SendMessageW(vParts, LVM_SETCOLUMNWIDTH, 0, 235); vFilling = false;
+    for (auto& sk : skins) {
+        int root = vAddItem(-1, skins.size() > 1 ? fmt("%s %d", model.c_str(), sk.first) : model, -1, false);
+        size_t most = 0; for (auto& g : sk.second) most = std::max(most, g.second.size());
+        for (auto& g : sk.second) {
+            string name = g.first >= 0 && g.first < (int)vImgNames.size() ? vImgNames[g.first] : "no texture";
+            if (name.compare(0, 3, "tex") == 0 && name.find('_') != string::npos) name = name.substr(name.find('_') + 1);
+            if (name.size() > 3 && name.compare(name.size() - 3, 3, "_f0") == 0) name.resize(name.size() - 3);
+            bool glove = lower(name).find("glove") != string::npos;
+            if (!glove && g.second.size() == most) name = "Тело (" + name + ")";
+
+            vector<int> left, right, mid;
+            for (int n : g.second) {
+                const string& s = vNodes[n].name;
+                if (glove && s.find("lef") != string::npos) left.push_back(n);
+                else if (glove && s.find("rig") != string::npos) right.push_back(n);
+                else mid.push_back(n);
+            }
+            bool sides = !left.empty() && !right.empty();
+            int group = vAddItem(root, name, -1, !sides);
+            auto leaves = [&](int parent, const vector<int>& list) { for (int n : list) vAddItem(parent, vNodes[n].name, n, false); };
+            if (sides) {
+                leaves(vAddItem(group, "Левая", -1, true), left);
+                leaves(vAddItem(group, "Правая", -1, true), right);
+                leaves(group, mid);
+            }
+            else { leaves(group, left); leaves(group, right); leaves(group, mid); }
+        }
+        SendMessageW(vParts, TVM_EXPAND, TVE_EXPAND, (LPARAM)vItems[root].h);
+    }
+    // обычные объекты сцены: по родителям из glTF
+    std::map<int, int> made;
+    std::function<int(int)> add = [&](int n) {
+        if (made.count(n)) return made[n];
+        int p = vNodes[n].parent >= 0 ? add(vNodes[n].parent) : -1;
+        return made[n] = vAddItem(p, vNodes[n].name, vNodes[n].mesh >= 0 ? n : -1, false);
+        };
+    for (int n : other) add(n);
+    vRefreshAll();
+    vFilling = false;
 }
 static void vCheckAll(bool on) {
-    LVITEMW st = {}; st.stateMask = LVIS_STATEIMAGEMASK; st.state = INDEXTOSTATEIMAGEMASK(on ? 2 : 1);
-    SendMessageW(vParts, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&st);
+    for (const TItem& t : vItems) if (t.node >= 0) vNodes[t.node].hidden = !on;
+    vRefreshAll();
 }
 static void vInit(HWND w) {
     vWin = pWin = w;
     INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES }; InitCommonControlsEx(&ic);
     WNDCLASSW wc = {}; wc.lpfnWndProc = vGlProc; wc.lpszClassName = L"dblgl"; wc.style = CS_OWNDC; wc.hCursor = LoadCursor(0, IDC_ARROW); RegisterClassW(&wc);
     pTree = make(w, WC_TREEVIEWW, L"", WS_BORDER | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS, 209, 0, 0, 0, 0);
-    vParts = make(w, WC_LISTVIEWW, L"", WS_BORDER | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL, 217, 0, 0, 0, 0);
-    SendMessageW(vParts, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_CHECKBOXES);
-    LVCOLUMNW col = {}; col.mask = LVCF_WIDTH; col.cx = 235; SendMessageW(vParts, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
+    vParts = make(w, WC_TREEVIEWW, L"", WS_BORDER | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS, 217, 0, 0, 0, 0);
+    SetWindowLongPtrW(vParts, GWL_STYLE, GetWindowLongPtrW(vParts, GWL_STYLE) | TVS_CHECKBOXES);
     make(w, L"BUTTON", L"Show all", 0, 218, 0, 0, 0, 0); make(w, L"BUTTON", L"Hide all", 0, 219, 0, 0, 0, 0);
     vCombo = make(w, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 201, 0, 0, 100, 400);
     vPlay = make(w, L"BUTTON", L"Pause", 0, 202, 0, 0, 0, 0);
@@ -287,15 +458,15 @@ static void vInit(HWND w) {
     vSpeedEdit = make(w, L"EDIT", L"1", WS_BORDER | ES_AUTOHSCROLL, 224, 0, 0, 0, 0);
     vSpeedSync = false;
     vSpeed = make(w, TRACKBAR_CLASSW, L"", TBS_NOTICKS, 221, 0, 0, 0, 0);
-    SendMessageW(vSpeed, TBM_SETRANGE, TRUE, MAKELPARAM(1, 100));   // 0.1 ... 10.0
-    SendMessageW(vSpeed, TBM_SETPAGESIZE, 0, 1);
-    SendMessageW(vSpeed, TBM_SETPOS, TRUE, 10);                     // 1.0
+    SendMessageW(vSpeed, TBM_SETRANGE, TRUE, MAKELPARAM(0, 400));   // 0.00 ... 4.00
+    SendMessageW(vSpeed, TBM_SETPAGESIZE, 0, 10);
+    SendMessageW(vSpeed, TBM_SETPOS, TRUE, 100);                    // 1.00
 }
 static void vMove(HWND c, int x, int y, int w, int h) { MoveWindow(c, x, y, std::max(0, w), std::max(0, h), TRUE); }
 // left: project tree, middle: 3D view, right: MDB lists (Animations tab)
 static void vLayout(HWND w) {
     RECT rc; GetClientRect(w, &rc); int W = rc.right, H = rc.bottom, top = 112;
-    int parts = (int)SendMessageW(vParts, LVM_GETITEMCOUNT, 0, 0); bool list = parts > 1;
+    int parts = (int)vItems.size(); bool list = parts > 0;
     int tw = pItems.empty() && !list ? 0 : 270, rw = vAnimTab ? std::min(440, W / 3) : 0, logH = vAnimTab ? 0 : 90;
     int x = 10 + tw, cw = W - x - 10 - rw, combo = std::max(120, std::min(360, cw - 260));
     ShowWindow(pTree, pItems.empty() ? SW_HIDE : SW_SHOW);
@@ -320,6 +491,18 @@ static void vLayout(HWND w) {
     vMove(status, rx, H - 30, rw - 10, 22);
     vMove(GetDlgItem(w, 215), rx, H - 102, 160, 28); vMove(GetDlgItem(w, 216), rx + 170, H - 102, 120, 28);
 }
+static void vCompact(VPart& p) {
+    std::map<size_t, size_t> ids; vector<float> pos, uv, jn, col;
+    auto copy = [](const vector<float>& from, vector<float>& to, size_t v, size_t n) {
+        if (from.size() >= n * (v + 1)) to.insert(to.end(), from.begin() + n * v, from.begin() + n * (v + 1));
+        };
+    for (float& f : p.ix) {
+        size_t v = (size_t)f; auto it = ids.insert({ v, ids.size() });
+        if (it.second) { copy(p.pos, pos, v, 3); copy(p.uv, uv, v, 2); copy(p.jn, jn, v, 4); copy(p.col, col, v, 4); }
+        f = (float)it.first->second;
+    }
+    p.pos = pos; p.uv = uv; p.jn = jn; p.col = col;
+}
 static bool vLoad(const string& path) {
     Gltf x; if (!x.load(path)) return false;
     wglMakeCurrent(vDc, vRc);
@@ -327,7 +510,9 @@ static bool vLoad(const string& path) {
     std::set<size_t> hid; if (path == vLast) for (size_t i = 0; i < vNodes.size(); i++) if (vNodes[i].hidden) hid.insert(i);
     vGeoDirty = true;
     vTex.clear(); vNodes.clear(); vMeshes.clear(); vClips.clear(); vSkins.clear(); vImgW = 0; vDblTex.clear(); vClip = -1; vFrame = 0; vPaused = false;
+    vImgNames.clear();
     for (const J& im : x.j["images"].a) {
+        vImgNames.push_back(im["name"].s);
         GLuint id = 0; glGenTextures(1, &id); glBindTexture(GL_TEXTURE_2D, id);
         int w = 0, h = 0; Bytes px;
         if (decodeImage(x, im, w, h, px)) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
@@ -343,6 +528,11 @@ static bool vLoad(const string& path) {
             if (at.has("JOINTS_0")) p.jn = x.read(at["JOINTS_0"], c);
             const J& bt = x.j["materials"].at((size_t)pr["material"].n)["pbrMetallicRoughness"]["baseColorTexture"];
             if (bt.has("index")) p.tex = (int)x.j["textures"].at((size_t)bt["index"].n)["source"].n;
+            if (at.has("COLOR_0")) { p.col = x.read(at["COLOR_0"], c); if (c != 4) p.col.clear(); }
+            p.blend = x.j["materials"].at((size_t)pr["material"].n)["alphaMode"].s == "BLEND";
+            const J& fc = x.j["materials"].at((size_t)pr["material"].n)["pbrMetallicRoughness"]["baseColorFactor"];
+            if (fc.a.size() == 4) p.alpha = (float)fc.a[3].n;
+            vCompact(p);
             vMeshes.back().push_back(p);
         }
     }
@@ -426,13 +616,15 @@ static bool vPreview(string& report) {
 }
 static void vSyncList(); static void vButtons();
 static void vNearMdb(const std::wstring& dbl) {
-    std::wstring dir = dbl.substr(0, dbl.find_last_of(L'\\'));
-    if (vAutoMdb && dir != vAutoDir) { mdbFiles.clear(); vAutoMdb = false; }
+    static std::wstring last;
+    if (!last.empty() && last != dbl) { mdbFiles.clear(); mdb.clear(); }
+    last = dbl;
     if (!mdbFiles.empty() || !mdb.empty()) return;
+    if (!pItems.empty()) { pFindMdb(pItems[0].path, 0); return; }
+    std::wstring dir = dbl.substr(0, dbl.find_last_of(L'\\'));
     pFindMdb(dir, 4);
     size_t up = dir.find_last_of(L'\\');
     if (mdbFiles.empty() && up != std::wstring::npos && up > 2) pFindMdb(dir.substr(0, up), 5);
-    vAutoMdb = !mdbFiles.empty(); vAutoDir = dir;
 }
 static void vOpenDbl(const std::wstring& p) {
     if (!readFile(u8(p), g) || !parseDbl()) { show("Cannot open DBL"); return; }
@@ -562,6 +754,7 @@ static void vImportModel(const std::wstring& target, std::wstring src) {
     if (ext(src) == L".fbx") { show("Converting FBX..."); std::wstring glb = vTemp(L"converted.glb"); if (!vBlender(src, glb)) { show("FBX conversion failed"); return; } src = glb; }
     if (!vBackup(target)) return;
     if (!readFile(u8(target), g) || !parseDbl()) { show("Cannot open DBL"); return; }
+    vDbl = target; vNearMdb(target);
     string result = importGltf(u8(src));
     bool ok = !result.compare(0, 8, "Imported") && writeFile(u8(target), g.data(), g.size());
     vOpenDbl(target);
@@ -600,7 +793,7 @@ static bool vExportObj(const std::wstring& path) {
     string obj = "mtllib " + u8(mtl) + "\n", mat;
     vector<M4> gm; int keep = vClip; vClip = -1; vGlobals(gm); vClip = keep;
     size_t base = 1;
-    for (size_t n = 0; n < vNodes.size(); n++) if (vNodes[n].mesh >= 0) for (const VPart& p : vMeshes[vNodes[n].mesh]) {
+    for (size_t n = 0; n < vNodes.size(); n++) if (vNodes[n].mesh >= 0 && !vNodes[n].hidden) for (const VPart& p : vMeshes[vNodes[n].mesh]) {
         vector<float> v = vPose(p, (int)n, gm); size_t count = v.size() / 3;
         obj += fmt("o part%zu\nusemtl m%d\n", base, p.tex);
         used.insert(p.tex);
@@ -621,6 +814,96 @@ static bool vExportObj(const std::wstring& path) {
     }
     return writeFile(u8(path), obj.data(), obj.size()) && writeFile(u8(dir + mtl), mat.data(), mat.size());
 }
+static bool vIsHidden(size_t i) { return i < vNodes.size() && vNodes[i].mesh >= 0 && vNodes[i].hidden; }
+static bool vPreviewOfDbl() { return vLast.find("dbltool_view") != string::npos; }
+
+static void vDropNumbers(string& s, const string& key) {
+    size_t a = s.find(key); if (a == string::npos) return;
+    a += key.size(); size_t b = s.find(']', a); if (b == string::npos) return;
+    string out; const char* p = s.c_str() + a;
+    while (p < s.c_str() + b) {
+        char* e; size_t n = (size_t)strtoull(p, &e, 10); if (e == p) break;
+        if (!vIsHidden(n)) out += (out.empty() ? "" : ",") + fmt("%zu", n);
+        p = *e == ',' ? e + 1 : e;
+    }
+    s.replace(a, b - a, out);
+}
+// removes hidden objects from a glTF made by unpack()
+static bool vFilterGltf(const string& from, const string& to) {
+    Bytes d; if (!readFile(from, d)) return false;
+    string j(d.begin(), d.end());
+    size_t i = j.find("}],\"nodes\":["); if (i == string::npos) return false;
+    i += 12;
+    for (size_t index = 0; i < j.size() && j[i] == '{'; index++) {
+        size_t e = i; int depth = 0; bool str = false;
+        for (; e < j.size(); e++) {
+            char c = j[e];
+            if (str) { if (c == '\\') e++; else if (c == '"') str = false; }
+            else if (c == '"') str = true;
+            else if (c == '{') depth++;
+            else if (c == '}' && !--depth) break;
+        }
+        string node = j.substr(i, e + 1 - i); size_t old = node.size();
+        if (vIsHidden(index)) for (const char* key : { ",\"mesh\":", ",\"skin\":" }) {
+            size_t a = node.find(key); if (a == string::npos) continue;
+            size_t b = node.find_first_not_of("0123456789", a + strlen(key));
+            node.erase(a, b - a);
+        }
+        vDropNumbers(node, "\"children\":[");
+        size_t empty = node.find(",\"children\":[]"); if (empty != string::npos) node.erase(empty, 14);
+        j.replace(i, old, node); i += node.size();
+        if (i < j.size() && j[i] == ',') i++;
+    }
+    vDropNumbers(j, "\"scenes\":[{\"nodes\":[");
+    return writeFile(to, j.data(), j.size());
+}
+// writes the DBL without hidden objects; the DBL in memory stays complete
+static bool vSaveVisible(const string& path) {
+    bool any = false; for (size_t i = 0; i < vNodes.size(); i++) any |= vIsHidden(i);
+    if (!any || !vPreviewOfDbl()) return writeFile(path, g.data(), g.size());
+    Gltf x; if (!x.load(vLast)) return false;
+    const vector<Mesh> ms = findMeshes();
+    const Bytes full = g;
+    std::set<size_t> hid;                              // vertex ids of hidden parts
+    for (size_t i = 0; i < vNodes.size(); i++) {
+        if (!vIsHidden(i)) continue;
+        const J& nd = x.j["nodes"].at(i); const string& n = nd["name"].s;
+        if (n.size() > 1 && n[0] == 'i' && n[1] >= '0' && n[1] <= '9') {   // placed object: zero size
+            size_t r = (size_t)strtoull(n.c_str() + 1, 0, 10);
+            for (int k = 0; k < 11; k++) if (k % 4 != 3) put(r + 0x20 + 4 * k, 0, 0);
+            continue;
+        }
+        for (const J& pr : x.j["meshes"].at((size_t)nd["mesh"].n)["primitives"].a) {
+            int ic, xc;
+            vector<float> id = x.read(pr["attributes"]["TEXCOORD_1"], ic), ix = x.read(pr["indices"], xc);
+            for (float f : ix) if (ic == 2 && 2 * (size_t)f < id.size()) hid.insert((size_t)(id[2 * (size_t)f] + .5f));
+        }
+    }
+    size_t base = 0;
+    for (const Mesh& m : ms) {
+        const size_t b = m.base;
+        uint32_t h[19]; for (int i = 0; i < 19; i++) h[i] = u32(b + 4 + 4 * i);
+        vector<size_t> first; for (const VB& v : m.vbs) { first.push_back(base); base += v.count; }
+        size_t vb = 0, ib = b + h[16];
+        for (uint32_t d = 0; d < h[14]; d++) {
+            size_t r = b + h[15] + 40ull * d; if (r + 40 > g.size()) break;
+            uint32_t decl = u32(r + 8), start = u32(r + 20), prim = u32(r + 32);
+            if (decl < h[6]) { uint32_t k = u32(b + h[7] + 20ull * decl + 16); if (k < m.vbs.size()) vb = k; }
+            if (u32(r + 36) != 5 || (uint64_t)start + prim + 2 > h[17]) continue;
+            vector<uint16_t> s(prim + 2); for (size_t k = 0; k < s.size(); k++) s[k] = u16(ib + 2 * (start + k));
+            // equal indices make the triangle invisible, the draw table stays the same
+            int fill = -1;
+            for (size_t k = 0; k < s.size(); k++) {
+                if (!hid.count(first[vb] + s[k])) continue;
+                if (fill < 0) fill = s[k];
+                uint16_t v = (uint16_t)fill; memcpy(&g[ib + 2 * (start + k)], &v, 2);
+            }
+        }
+    }
+    bool ok = writeFile(path, g.data(), g.size());
+    g = full;
+    return ok;
+}
 static void vExportFile() {
     string name; std::wstring e = ext(vSel);
     if (vIsImage(e) || vDblTexShown()) {
@@ -632,16 +915,22 @@ static void vExportFile() {
             show(vSaveImage(wide16(name), w, h, px) ? "Texture exported" : "Export failed");
         return;
     }
-    vLast.clear(); vOpenDbl(std::wstring(vSel));              // export exactly the selected DBL
+    // reopen only if another DBL is selected, so the checkboxes stay
+    if (vSel != vDbl || !vPreviewOfDbl()) { vOpenDbl(std::wstring(vSel)); }
     if (vDblTexShown()) { vExportFile(); return; }
-    if (vLast.empty()) return;
+    if (!vPreviewOfDbl()) return;
+    bool visible = false; for (const VNode& n : vNodes) visible |= n.mesh >= 0 && !n.hidden;
+    if (!visible) { show("Nothing to export: all objects are hidden"); return; }
     int k = vMenu({ L"Export FBX (needs Blender)", L"Export GLB (needs Blender)", L"Export OBJ", L"Export glTF" });
     const wchar_t* filters[] = { L"FBX\0*.fbx\0", L"GLB\0*.glb\0", L"OBJ\0*.obj\0", L"glTF\0*.gltf\0" }, * exts[] = { L"fbx", L"glb", L"obj", L"gltf" };
     if (!k || !ask(vWin, true, filters[k - 1], exts[k - 1], name)) return;
     bool ok;
     if (k == 3) ok = vExportObj(wide16(name));
-    else if (k == 4) ok = !unpack(name).compare(0, 8, "Unpacked");
-    else ok = vBlender(wide16(vLast), wide16(name));
+    else if (k == 4) ok = !unpack(name).compare(0, 8, "Unpacked") && vFilterGltf(name, name);
+    else {
+        string tmp = vLast.substr(0, vLast.find_last_of("\\/") + 1) + "visible.gltf";
+        ok = vFilterGltf(vLast, tmp) && vBlender(wide16(tmp), wide16(name));
+    }
     show(ok ? "Exported: " + name : string("Export failed"));
 }
 static void vButtons() {
@@ -835,6 +1124,7 @@ static void vSaveAnims() {
     SendMessageW(vCombo, CB_SETCURSEL, vClip + 1, 0); vFrame = 0; vSyncList();
     SetWindowTextW(status, L"Saved (.bak kept)");
 }
+#include "import.h"
 static WNDPROC oldMain;
 static LRESULT CALLBACK mainHook(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_COMMAND) {
@@ -856,6 +1146,15 @@ static LRESULT CALLBACK mainHook(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (id == 6) vAutoMdb = false;
         if (id == 216) { vSaveAnims(); return 0; }
         if (id == 12 && HIWORD(wp) == LBN_SELCHANGE) { vPlayFromList(); return 0; }
+        if (id == 3) { string p; if (!vDbl.empty() && ask(w, false, L"glTF / GLB / FBX\0*.gltf;*.glb;*.fbx\0", L"glb", p)) vImportModel(std::wstring(vDbl), wide16(p)); return 0; }
+        if (id == 4) {
+            string p;
+            if (!chunks.empty() && ask(w, true, L"DBL\0*.dbl\0All files\0*.*\0", L"dbl", p)) {
+                if (GetFileAttributesW(wide16(p).c_str()) != INVALID_FILE_ATTRIBUTES && !vBackup(wide16(p))) return 0;
+                show(vSaveVisible(p) ? "Saved (only checked objects)" : "Write error");
+            }
+            return 0;
+        }
         if (id == 213) { vImportFile(); return 0; }
         if (id == 214) { vExportFile(); return 0; }
         if (id == 224) {
@@ -888,11 +1187,38 @@ static LRESULT CALLBACK mainHook(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return r;
     }
     if (m == WM_SIZE) { LRESULT r = CallWindowProcW(oldMain, w, m, wp, lp); vLayout(w); return r; }
+    if (m == WM_APP + 1) { vCheckClicked((int)wp); return 0; }
+    if (m == WM_APP + 2) { vSelectItem(-1); return 0; }
     if (m == WM_NOTIFY) {
-        NMLISTVIEW* n = (NMLISTVIEW*)lp;
-        if (n->hdr.hwndFrom == vParts && n->hdr.code == LVN_ITEMCHANGED && !vFilling && (n->uNewState & LVIS_STATEIMAGEMASK) && (size_t)n->lParam < vNodes.size()) {
-            vNodes[n->lParam].hidden = (n->uNewState & LVIS_STATEIMAGEMASK) != INDEXTOSTATEIMAGEMASK(2);
-            vGeoDirty = true; InvalidateRect(vGl, 0, FALSE);
+        NMHDR* h = (NMHDR*)lp;
+        if (h->hwndFrom == vParts) {
+            if (h->code == (UINT)NM_CUSTOMDRAW) {
+                NMTVCUSTOMDRAW* cd = (NMTVCUSTOMDRAW*)lp;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    int i = (int)cd->nmcd.lItemlParam;
+                    bool on = vSelItem >= 0 && i < (int)vItems.size() && vInBranch(i, vSelItem);
+                    cd->clrTextBk = on ? RGB(0, 120, 215) : RGB(255, 255, 255);
+                    cd->clrText = on ? RGB(255, 255, 255) : RGB(0, 0, 0);
+                    cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
+                }
+                return CDRF_DODEFAULT;
+            }
+            if (h->code == TVN_SELCHANGEDW && !vFilling) {
+                NMTREEVIEWW* t = (NMTREEVIEWW*)lp;
+                vSelectItem(t->itemNew.hItem ? (int)t->itemNew.lParam : -1);
+            }
+            if (h->code == (UINT)NM_CLICK) {
+                TVHITTESTINFO ht = {}; GetCursorPos(&ht.pt); ScreenToClient(vParts, &ht.pt);
+                SendMessageW(vParts, TVM_HITTEST, 0, (LPARAM)&ht);
+                if (!ht.hItem) PostMessageW(w, WM_APP + 2, 0, 0);          // пустое место
+                else if (ht.flags & TVHT_ONITEMSTATEICON) {                 // галочка
+                    TVITEMW it = {}; it.mask = TVIF_PARAM; it.hItem = ht.hItem;
+                    SendMessageW(vParts, TVM_GETITEMW, 0, (LPARAM)&it);
+                    PostMessageW(w, WM_APP + 1, (WPARAM)it.lParam, 0);
+                }
+            }
+            return 0;
         }
         vTreeNotify(lp);
     }
